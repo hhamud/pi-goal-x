@@ -4,6 +4,21 @@
 
 It gives the agent a persistent objective, a structured plan, visible progress, and an independent completion review. Goals remain available across sessions, so the agent can continue working with the same objective and progress record.
 
+## This fork
+
+Working clone: this directory (`hhamud/pi-goal-x`).
+Upstream: `tmonk/pi-goal-x` (remote `upstream`).
+
+Sync latest upstream into fork `main` (fast-forward only):
+
+```bash
+./scripts/sync-upstream.sh
+```
+
+Then reload pi (`/reload`) or run `pi update --extensions` if the installed checkout needs reconciling.
+
+Local changes go on feature branches off `main`, then `git push -u origin HEAD`. Keep `main` a clean fast-forward of upstream plus merged fork work.
+
 ## Features
 
 ### Regular goals
