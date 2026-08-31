@@ -288,21 +288,106 @@ async function runGoalAgentPauseFlow(ctx: ExtensionContext, reason: string | und
 	};
 }
 
+async function runGoalBudgetUpdateFlow(
+	ctx: ExtensionContext,
+	tokenBudget: number | undefined,
+	removeTokenBudget: boolean | undefined,
+): Promise<AgentToolResult<unknown>> {
+	core.reconcileFocusedGoalFromDisk(ctx);
+	const current = core.state.goal;
+	if (!current) {
+		return { content: [{ type: "text", text: "No goal is set; there is no token budget to update." }], details: goalDetails(null) };
+	}
+	if (current.status === "complete") {
+		return { content: [{ type: "text", text: "Goal is complete; its token budget can no longer be changed." }], details: goalDetails(current) };
+	}
+	if (tokenBudget !== undefined && removeTokenBudget === true) {
+		return { content: [{ type: "text", text: "Choose one budget action: set token_budget or set remove_token_budget=true, not both." }], details: goalDetails(current) };
+	}
+	if (tokenBudget === undefined && removeTokenBudget !== true) {
+		return { content: [{ type: "text", text: "A budget update requires token_budget or remove_token_budget=true." }], details: goalDetails(current) };
+	}
+
+	let nextBudget: number | undefined;
+	if (tokenBudget !== undefined) {
+		const gate = validateTokenBudgetInput(tokenBudget);
+		if (!gate.ok) return { content: [{ type: "text", text: gate.message }], details: goalDetails(current) };
+		if (gate.value <= current.usage.tokensUsed) {
+			return {
+				content: [{ type: "text", text: `token_budget must be greater than already-accounted usage (${current.usage.tokensUsed} tokens). Usage is cumulative and is not reset when the budget changes.` }],
+				details: goalDetails(current),
+			};
+		}
+		nextBudget = gate.value;
+		if (current.tokenBudget === nextBudget) {
+			return { content: [{ type: "text", text: `Token budget is already ${nextBudget} tokens; nothing changed.` }], details: goalDetails(current) };
+		}
+	} else if (current.tokenBudget === undefined) {
+		return { content: [{ type: "text", text: "This goal has no token budget; nothing changed." }], details: goalDetails(current) };
+	}
+
+	const wasBudgetLimited = current.status === "budget_limited";
+	const result = core.goalService.apply(ctx, {
+		reconcile: false,
+		refreshFromDisk: true,
+		mutate: (g) => {
+			const next = {
+				...g,
+				status: g.status === "budget_limited" ? "paused" as const : g.status,
+				autoContinue: g.status === "budget_limited" ? false : g.autoContinue,
+				stopReason: g.status === "budget_limited" ? "user" as const : g.stopReason,
+				pauseReason: g.status === "budget_limited" ? undefined : g.pauseReason,
+				pauseSuggestedAction: g.status === "budget_limited" ? undefined : g.pauseSuggestedAction,
+				updatedAt: nowIso(),
+			};
+			if (nextBudget === undefined) delete next.tokenBudget;
+			else next.tokenBudget = nextBudget;
+			return next;
+		},
+	});
+	if (!result.ok) {
+		return {
+			content: [{ type: "text", text: `Goal budget update failed: ${result.message ?? "the state mutation was rejected"}. The budget was NOT changed.` }],
+			details: goalDetails(core.state.goal),
+		};
+	}
+
+	if (result.goal?.status === "paused") {
+		core.clearContinuationState();
+		core.clearActiveAccounting();
+	} else if (result.goal?.status === "active") {
+		core.beginAccounting();
+	}
+	core.updateUI(ctx);
+	const action = nextBudget === undefined ? "removed" : `set to ${nextBudget} tokens`;
+	const resume = wasBudgetLimited ? " The budget-limited goal is now paused; run /goal-resume to continue." : "";
+	return {
+		content: [{ type: "text", text: `Token budget ${action}. Accounted usage remains ${result.goal?.usage.tokensUsed ?? current.usage.tokensUsed} tokens.${resume}` }],
+		details: goalDetails(result.goal ?? core.state.goal),
+		terminate: wasBudgetLimited,
+	};
+}
+
 pi.registerTool(defineTool({
 	name: "update_goal",
 	label: "Update Goal",
-	description: "Report a terminal or pausing outcome for the current run: status \"complete\" (runs the independent completion auditor, which verifies from actual evidence — an optional completion_summary is an untrusted claim only), status \"blocked\" (records a distinct agent-blocked state and stops continuation; use only after the same blocker recurs on three consecutive goal turns), or status \"paused\" (immediate agent-initiated pause with a required reason). Never archive or abandon a goal yourself: if it should be discarded, ask the user to run /goal-clear.",
-	promptSnippet: "Report the current run as complete (audited), blocked (after three consecutive identical blockers), or paused (immediate, with a reason).",
+	description: "Update the focused goal. Use status for a terminal/pausing lifecycle outcome, or—only when the user explicitly asks—use token_budget/remove_token_budget to change the existing token cap without resetting usage. Lifecycle and budget mutations are mutually exclusive in one call. Never archive or abandon a goal yourself: if it should be discarded, ask the user to run /goal-clear.",
+	promptSnippet: "Report a lifecycle outcome, or apply an explicit user-requested token budget change. Never invent or silently raise a budget.",
 	promptGuidelines: [
 		"Call update_goal({status: \"complete\"}) only when every requirement is satisfied. The independent auditor derives the requirements from the objective and any verification contract and inspects the actual workspace evidence. An optional completion_summary is passed to the auditor as an UNTRUSTED claim — it is never evidence and can never substitute for real artifacts or make a disapproved goal complete.",
 		"Call update_goal({status: \"blocked\"}) only after the SAME blocker has recurred on three consecutive goal turns. Do not block on the first or second occurrence — keep trying concrete next steps and ask for help when genuinely stuck.",
 		"Call update_goal({status: \"paused\"}) for an immediate pause with a required reason and optional suggested action. It records goal_paused with source agent and stops continuation.",
+		"Use token_budget or remove_token_budget only when the user explicitly asks to set, raise, lower, or remove the focused goal's token budget. Never invent a budget and never increase one merely to keep working.",
+		"A finite token_budget must remain above already-accounted usage. Budget changes preserve cumulative usage; a budget-limited goal becomes paused after a valid raise/removal and still requires the user to run /goal-resume.",
+		"Do not combine a lifecycle status change with a budget change in the same update_goal call.",
 		"Do not use update_goal as an escape hatch: if the objective is achieved, complete it; if it is not, do not complete it. The goal objective is immutable — if requirements change, ask the user to run /goal-tweak instead of editing the objective yourself.",
 		"Never archive or abandon a goal on your own. When a goal should be discarded, stop and ask the user to run /goal-clear (user-owned abandonment).",
 		"For sisyphus goals, do not mark complete until every numbered step has been executed and individually verified against its done criterion.",
 	],
 	parameters: Type.Object({
-		status: StringEnum(["complete", "blocked", "paused"] as const, { description: "complete runs the independent auditor; blocked records a distinct agent-blocked state; paused is an immediate agent pause with a required reason." }),
+		status: Type.Optional(StringEnum(["complete", "blocked", "paused"] as const, { description: "Lifecycle action: complete runs the independent auditor; blocked records a distinct agent-blocked state; paused is an immediate agent pause with a required reason." })),
+		token_budget: Type.Optional(Type.Integer({ minimum: 1, description: "Set a new token budget on the focused goal. Use only when explicitly requested by the user; must exceed already-accounted usage." })),
+		remove_token_budget: Type.Optional(Type.Boolean({ description: "Remove the focused goal's token budget. Use only when explicitly requested by the user." })),
 		reason: Type.Optional(Type.String({ description: "Required when status is paused: why the work is pausing." })),
 		suggested_action: Type.Optional(Type.String({ description: "Optional suggested next step when status is paused." })),
 		completion_summary: Type.Optional(Type.String({ description: "Optional untrusted executor claim shown to the auditor; never evidence." })),
@@ -312,6 +397,23 @@ pi.registerTool(defineTool({
 		// P1-3: persist any buffered in-turn mutations now so the auditor and
 		// status transitions observe the current task/state, not the stale disk.
 		core.flushGoalTransaction(ctx);
+		const hasBudgetAction = params.token_budget !== undefined || params.remove_token_budget === true;
+		const hasLifecycleAction = params.status !== undefined;
+		if (hasBudgetAction && hasLifecycleAction) {
+			return {
+				content: [{ type: "text", text: "update_goal accepts one mutation family per call: choose a lifecycle status or a token-budget change, not both." }],
+				details: goalDetails(core.state.goal),
+			};
+		}
+		if (hasBudgetAction) {
+			return runGoalBudgetUpdateFlow(ctx, params.token_budget, params.remove_token_budget);
+		}
+		if (!hasLifecycleAction) {
+			return {
+				content: [{ type: "text", text: "update_goal requires status, token_budget, or remove_token_budget=true." }],
+				details: goalDetails(core.state.goal),
+			};
+		}
 		if (params.status === "blocked") {
 			return runGoalBlockedFlow(ctx);
 		}
@@ -321,7 +423,8 @@ pi.registerTool(defineTool({
 		return deps.runGoalCompletionFlow(core, ctx, params.completion_summary);
 	},
 	renderCall(args, theme) {
-		return new Text(theme.fg("toolTitle", "update_goal ") + theme.fg("muted", args?.status ?? ""), 0, 0);
+		const action = args?.status ?? (args?.remove_token_budget ? "budget remove" : args?.token_budget !== undefined ? `budget ${args.token_budget}` : "");
+		return new Text(theme.fg("toolTitle", "update_goal ") + theme.fg("muted", action), 0, 0);
 	},
 	renderResult(result, _options, theme) {
 		return renderGoalResult(result, _options, theme);
